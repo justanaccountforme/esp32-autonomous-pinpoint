@@ -1,0 +1,24 @@
+# PlatformIO
+.pio/
+.pioenvs/
+*.bin
+*.elf
+*.hex
+*.map
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Graphify
+graphify-out/
+
+# Python
+__pycache__/
+*.pyc
