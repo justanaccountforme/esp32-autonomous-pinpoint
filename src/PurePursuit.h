@@ -2,11 +2,15 @@
 #define PURE_PURSUIT_H
 
 #include <Arduino.h>
-#include "MecanumIK.h"
+#include <Wire.h>
+#include "../platform/common/IPlatform.h"
+
+using namespace Platform;
 
 // ============================================================
 // Pure Pursuit Path Follower for Mecanum
 // Pre-computed cubic bezier paths in PROGMEM
+// Uses Platform abstraction layer
 // ============================================================
 
 // Cubic Bezier: B(t) = (1-t)³P0 + 3(1-t)²tP1 + 3(1-t)t²P2 + t³P3
@@ -27,15 +31,26 @@ struct Path {
     float lookahead_mm;           // Pure pursuit lookahead distance
 };
 
-// Robot pose
+// Robot pose (uses Platform::Pose2D compatible structure)
 struct Pose {
     float x, y, heading;  // mm, mm, radians
 };
 
+// Convert Platform::Pose2D to local Pose
+inline Pose toLocalPose(const Pose2D& p) {
+    return Pose{p.x, p.y, p.heading};
+}
+
+// Convert local Pose to Platform::Pose2D
+inline Pose2D toPlatformPose(const Pose& p) {
+    return Pose2D{p.x, p.y, p.heading};
+}
+
 // Pure Pursuit Controller
 class PurePursuitFollower {
 public:
-    PurePursuitFollower(MecanumDrive* drive) : _drive(drive) {}
+    // Takes Platform::IMecanumDrive interface
+    PurePursuitFollower(IMecanumDrive* drive) : _drive(drive) {}
 
     // Load a path (from PROGMEM)
     void setPath(const Path* path) {
@@ -46,7 +61,7 @@ public:
     }
 
     // Main update loop - call at 50Hz
-    bool update(const Pose& currentPose, float dt) {
+    bool update(const Pose2D& currentPose, float dt) {
         if (!_path || _finished) return true;
 
         // Find nearest point on current segment
@@ -54,7 +69,7 @@ public:
         memcpy_P(&seg, &_path->segments[_segmentIndex], sizeof(BezierSegment));
 
         // Project current pose onto path to find progress t
-        _t = findNearestT(currentPose, seg);
+        _t = findNearestT(toLocalPose(currentPose), seg);
         
         // If past end of segment, advance
         if (_t >= 1.0f) {
@@ -104,7 +119,7 @@ public:
     uint8_t currentSegment() const { return _segmentIndex; }
 
 private:
-    MecanumDrive* _drive;
+    IMecanumDrive* _drive;
     const Path* _path = nullptr;
     uint8_t _segmentIndex = 0;
     float _t = 0.0f;

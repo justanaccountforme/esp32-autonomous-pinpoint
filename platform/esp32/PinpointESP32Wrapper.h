@@ -1,17 +1,18 @@
 #pragma once
 
-#include <Arduino.h>
+#include "../common/IPlatform.h"
 #include <Wire.h>
 
+using namespace Platform;
+
 // ============================================================
-// Pinpoint ESP32 Driver - Zero-STL, Fixed Buffers
-// Adapted from goBILDA Pinpoint Arduino Library
-// I2C Address: 0x31, Registers little-endian
+// Pinpoint ESP32 Wrapper - Custom Driver Conforming to IPoseProvider
+// Based on GoBILDA Pinpoint Arduino Library register map
+// Uses Platform::PinpointData, Platform::Pose2D, Platform::ChassisVel
 // ============================================================
 
 #define PINPOINT_I2C_ADDR 0x31
 
-// Pinpoint Register Map
 enum PinpointReg : uint8_t {
     REG_DEVICE_ID       = 1,
     REG_DEVICE_VERSION  = 2,
@@ -40,48 +41,7 @@ enum PinpointReg : uint8_t {
     REG_SET_BULK        = 25
 };
 
-// Device Status Bitfield
-struct PinpointStatus {
-    bool ready = false;
-    bool calibrating = false;
-    bool xPodDetected = false;
-    bool yPodDetected = false;
-    bool faultImuRunaway = false;
-    bool faultBadWriteCRC = false;
-    bool faultBadRead = false;
-    
-    static PinpointStatus fromRaw(uint32_t raw) {
-        PinpointStatus s;
-        s.ready = !(raw & 0b000001) && !(raw & 0b000010);  // NOT_READY or CALIBRATING
-        s.calibrating = (raw & 0b000100);
-        s.xPodDetected = (raw & 0b001000);
-        s.yPodDetected = (raw & 0b010000);
-        return s;
-    }
-};
-
-// Bulk Read Data Structure (fixed size, no STL)
-struct PinpointData {
-    PinpointStatus status;
-    uint32_t loopTimeUs = 0;
-    int32_t encoderX = 0;
-    int32_t encoderY = 0;
-    float x_mm = 0.0f;
-    float y_mm = 0.0f;
-    float heading_rad = 0.0f;
-    float velX_mm_s = 0.0f;
-    float velY_mm_s = 0.0f;
-    float velH_rad_s = 0.0f;
-    float mmPerTick = 0.0f;
-    float offsetX_mm = 0.0f;
-    float offsetY_mm = 0.0f;
-    float yawScalar = 0.0f;
-    bool crcError = false;
-    bool i2cError = false;
-    uint32_t timestamp_ms = 0;
-};
-
-// CRC8 (Polynomial 0x31, Init 0x90) - computed at compile time
+// CRC8 (Polynomial 0x31, Init 0x90)
 static uint8_t CRC8_TABLE[256];
 static bool CRC8_TABLE_INIT = false;
 
@@ -107,14 +67,10 @@ inline uint8_t crc8_compute(const uint8_t* data, uint8_t len) {
     return crc;
 }
 
-// Float/Int byte conversion (little-endian)
 inline void floatToBytes(float val, uint8_t* bytes) {
     union { float f; uint8_t b[4]; } u;
     u.f = val;
-    bytes[0] = u.b[0];
-    bytes[1] = u.b[1];
-    bytes[2] = u.b[2];
-    bytes[3] = u.b[3];
+    bytes[0] = u.b[0]; bytes[1] = u.b[1]; bytes[2] = u.b[2]; bytes[3] = u.b[3];
 }
 
 inline void uint32ToBytes(uint32_t val, uint8_t* bytes) {
@@ -126,37 +82,18 @@ inline void uint32ToBytes(uint32_t val, uint8_t* bytes) {
 
 inline float bytesToFloat(const uint8_t* bytes) {
     union { float f; uint8_t b[4]; } u;
-    u.b[0] = bytes[0];
-    u.b[1] = bytes[1];
-    u.b[2] = bytes[2];
-    u.b[3] = bytes[3];
+    u.b[0] = bytes[0]; u.b[1] = bytes[1]; u.b[2] = bytes[2]; u.b[3] = bytes[3];
     return u.f;
 }
 
-inline int32_t bytesToInt32(const uint8_t* bytes) {
-    return (int32_t)(
-        (uint32_t)bytes[0] |
-        ((uint32_t)bytes[1] << 8) |
-        ((uint32_t)bytes[2] << 16) |
-        ((uint32_t)bytes[3] << 24)
-    );
-}
-
 inline uint32_t bytesToUint32(const uint8_t* bytes) {
-    return (uint32_t)bytes[0] |
-           ((uint32_t)bytes[1] << 8) |
-           ((uint32_t)bytes[2] << 16) |
-           ((uint32_t)bytes[3] << 24);
+    return (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
 }
 
-// ============================================================
-// PinpointESP32 Class
-// ============================================================
-class PinpointESP32 {
+class PinpointESP32Wrapper {
 public:
-    PinpointESP32() : _wire(&Wire), _hasV2Firmware(false), _lastError(0) {}
-
-    // Initialize with custom I2C pins (ESP32-S3: SDA=1, SCL=2 default)
+    PinpointESP32Wrapper() : _wire(&Wire), _hasV2Firmware(false), _lastError(0) {}
+    
     bool begin(TwoWire& wire = Wire, uint8_t sda = 1, uint8_t scl = 2, uint32_t freq = 400000) {
         _wire = &wire;
         _wire->begin(sda, scl, freq);
@@ -164,14 +101,13 @@ public:
 
         uint32_t id = readRegister(REG_DEVICE_ID);
         if (id != 2) {
-            _lastError = 1; // Wrong device ID
+            _lastError = 1;
             return false;
         }
 
         uint32_t version = readRegister(REG_DEVICE_VERSION);
         _hasV2Firmware = (version >= 3);
 
-        // Configure bulk read for essential registers (10 registers × 4 bytes = 40 bytes)
         if (_hasV2Firmware) {
             uint8_t bulkRegs[10] = {
                 REG_DEVICE_STATUS, REG_LOOP_TIME,
@@ -181,17 +117,15 @@ public:
             };
             writeRegister(REG_SET_BULK, bulkRegs, 10);
         }
-
         return true;
     }
-
-    // One-shot bulk read - returns all fused data
+    
+    // Return Platform::PinpointData
     PinpointData readBulk() {
         PinpointData data;
         data.timestamp_ms = millis();
 
         if (_hasV2Firmware) {
-            // Bulk read: 10 registers × 4 bytes + 1 CRC = 41 bytes
             uint8_t buffer[41];
             _wire->beginTransmission(PINPOINT_I2C_ADDR);
             _wire->write(REG_BULK_READ);
@@ -204,9 +138,7 @@ public:
                 return data;
             }
 
-            for (uint8_t i = 0; i < 40; i++) {
-                buffer[i] = _wire->read();
-            }
+            for (uint8_t i = 0; i < 40; i++) buffer[i] = _wire->read();
             uint8_t crc = _wire->read();
 
             if (crc8_compute(buffer, 40) != crc) {
@@ -215,87 +147,62 @@ public:
                 return data;
             }
 
-            // Parse bulk data (10 registers × 4 bytes)
-            data.status = PinpointStatus::fromRaw(bytesToUint32(&buffer[0]));
-            data.loopTimeUs = bytesToUint32(&buffer[4]);
-            data.encoderX = bytesToInt32(&buffer[8]);
-            data.encoderY = bytesToInt32(&buffer[12]);
-            data.x_mm = bytesToFloat(&buffer[16]);
-            data.y_mm = bytesToFloat(&buffer[20]);
-            data.heading_rad = bytesToFloat(&buffer[24]);
-            data.velX_mm_s = bytesToFloat(&buffer[28]);
-            data.velY_mm_s = bytesToFloat(&buffer[32]);
-            data.velH_rad_s = bytesToFloat(&buffer[36]);
-
+            // Parse bulk data: status, loopTime, encoderX, encoderY, X_POS, Y_POS, HEADING, X_VEL, Y_VEL, H_VEL
+            uint32_t statusRaw = bytesToUint32(&buffer[0]);
+            data.pose.x = bytesToFloat(&buffer[16]);
+            data.pose.y = bytesToFloat(&buffer[20]);
+            data.pose.heading = bytesToFloat(&buffer[24]) * PI / 180.0f; // deg to rad
+            data.velocity.vx = bytesToFloat(&buffer[28]);
+            data.velocity.vy = bytesToFloat(&buffer[32]);
+            data.velocity.omega = bytesToFloat(&buffer[36]) * PI / 180.0f;
+            
+            // Parse status
+            data.ready = !(statusRaw & 0b000001) && !(statusRaw & 0b000010);
+            data.crcError = false;
+            data.i2cError = false;
         } else {
-            // V1 firmware - individual reads
-            data.status = PinpointStatus::fromRaw(readRegister(REG_DEVICE_STATUS));
-            data.loopTimeUs = readRegister(REG_LOOP_TIME);
-            data.encoderX = (int32_t)readRegister(REG_X_ENCODER);
-            data.encoderY = (int32_t)readRegister(REG_Y_ENCODER);
-            data.x_mm = readFloatRegister(REG_X_POS);
-            data.y_mm = readFloatRegister(REG_Y_POS);
-            data.heading_rad = readFloatRegister(REG_HEADING);
-            data.velX_mm_s = readFloatRegister(REG_X_VEL);
-            data.velY_mm_s = readFloatRegister(REG_Y_VEL);
-            data.velH_rad_s = readFloatRegister(REG_H_VEL);
+            data.pose.x = readFloatRegister(REG_X_POS);
+            data.pose.y = readFloatRegister(REG_Y_POS);
+            data.pose.heading = readFloatRegister(REG_HEADING) * PI / 180.0f;
+            data.velocity.vx = readFloatRegister(REG_X_VEL);
+            data.velocity.vy = readFloatRegister(REG_Y_VEL);
+            data.velocity.omega = readFloatRegister(REG_H_VEL) * PI / 180.0f;
+            
+            uint32_t statusRaw = readRegister(REG_DEVICE_STATUS);
+            data.ready = !(statusRaw & 0b000001) && !(statusRaw & 0b000010);
         }
-
-        data.mmPerTick = readFloatRegister(REG_MM_PER_TICK);
-        data.offsetX_mm = readFloatRegister(REG_X_OFFSET);
-        data.offsetY_mm = readFloatRegister(REG_Y_OFFSET);
-        data.yawScalar = readFloatRegister(REG_YAW_SCALAR);
 
         return data;
     }
-
-    // Configuration (match FTC PinpointConfig)
+    
     void setOffsets(float x_mm, float y_mm) {
         uint8_t buf[4];
         floatToBytes(x_mm, buf); writeRegister(REG_X_OFFSET, buf, 4);
         floatToBytes(y_mm, buf); writeRegister(REG_Y_OFFSET, buf, 4);
     }
-
+    
     void setEncoderDirections(bool xForward, bool yForward) {
         uint32_t ctrl = 0;
-        // Bit 2: X backward, Bit 3: X forward, Bit 4: Y backward, Bit 5: Y forward
         ctrl |= (xForward ? (1 << 3) : (1 << 2));
         ctrl |= (yForward ? (1 << 5) : (1 << 4));
         uint8_t buf[4];
         uint32ToBytes(ctrl, buf);
         writeRegister(REG_DEVICE_CONTROL, buf, 4);
     }
-
+    
     void setEncoderResolution(float mmPerTick) {
         uint8_t buf[4];
         floatToBytes(mmPerTick, buf);
         writeRegister(REG_MM_PER_TICK, buf, 4);
     }
-
-    void setYawScalar(float scalar) {
-        uint8_t buf[4];
-        floatToBytes(scalar, buf);
-        writeRegister(REG_YAW_SCALAR, buf, 4);
-    }
-
-    // Origin setting (call once at autonomous init - like FTC setPose)
+    
     void setOrigin(float x_mm, float y_mm, float heading_rad) {
         uint8_t buf[4];
         floatToBytes(x_mm, buf); writeRegister(REG_X_POS, buf, 4);
         floatToBytes(y_mm, buf); writeRegister(REG_Y_POS, buf, 4);
-        floatToBytes(heading_rad, buf); writeRegister(REG_HEADING, buf, 4);
+        floatToBytes(heading_rad * 180.0f / PI, buf); writeRegister(REG_HEADING, buf, 4);
     }
-
-    void recalibrateIMU() {
-        uint8_t buf[4] = {1, 0, 0, 0}; // Bit 0
-        writeRegister(REG_DEVICE_CONTROL, buf, 4);
-    }
-
-    void resetPositionAndIMU() {
-        uint8_t buf[4] = {2, 0, 0, 0}; // Bit 1
-        writeRegister(REG_DEVICE_CONTROL, buf, 4);
-    }
-
+    
     int getLastError() const { return _lastError; }
     bool hasV2Firmware() const { return _hasV2Firmware; }
 
@@ -303,13 +210,14 @@ private:
     TwoWire* _wire;
     bool _hasV2Firmware;
     int _lastError;
+    static constexpr uint8_t PINPOINT_DEVICE_ID = 2;
 
     uint32_t readRegister(uint8_t reg) {
         _wire->beginTransmission(PINPOINT_I2C_ADDR);
         _wire->write(reg);
         _wire->endTransmission(false);
         
-        uint8_t count = _hasV2Firmware ? 5 : 4; // +1 CRC for V2
+        uint8_t count = _hasV2Firmware ? 5 : 4;
         uint8_t received = _wire->requestFrom(PINPOINT_I2C_ADDR, count, true);
         if (received < 4) {
             _lastError = 2;
@@ -328,7 +236,7 @@ private:
         }
         return bytesToUint32(buf);
     }
-
+    
     float readFloatRegister(uint8_t reg) {
         _wire->beginTransmission(PINPOINT_I2C_ADDR);
         _wire->write(reg);
@@ -353,7 +261,7 @@ private:
         }
         return bytesToFloat(buf);
     }
-
+    
     void writeRegister(uint8_t reg, const uint8_t* data, uint8_t len) {
         _wire->beginTransmission(PINPOINT_I2C_ADDR);
         _wire->write(reg);
